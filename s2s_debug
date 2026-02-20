@@ -1,0 +1,349 @@
+import asyncio
+import websockets
+import os
+import json
+import base64
+import time
+import numpy as np
+import soundfile as sf
+import requests
+from scipy.signal import resample_poly
+from dotenv import load_dotenv
+import wave
+from typing import Dict, Any, Optional
+
+# =============================
+# LOAD ENV
+# =============================
+load_dotenv()
+
+API_KEY = os.getenv("AZURE_OPENAI_API_KEY")
+ENDPOINT = os.getenv("AZURE_OPENAI_ENDPOINT")
+DEPLOYMENT = os.getenv("AZURE_OPENAI_DEPLOYMENT")
+
+if not API_KEY or not ENDPOINT or not DEPLOYMENT:
+    raise Exception("Missing Azure environment variables")
+
+REALTIME_URL = (
+    f"{ENDPOINT.replace('https://','wss://')}/openai/realtime"
+    f"?api-version=2024-10-01-preview"
+    f"&deployment={DEPLOYMENT}"
+)
+
+PCM_RATE = 24000
+
+# =============================
+# AUDIO HELPERS
+# =============================
+def load_audio(path: str) -> bytes:
+    audio, sr = sf.read(path, always_2d=False)
+    print(f"[AUDIO] Loaded '{path}' sr={sr}, dtype={getattr(audio, 'dtype', type(audio))}, shape={getattr(audio, 'shape', None)}")
+
+    # If stereo -> mono
+    if isinstance(audio, np.ndarray) and audio.ndim == 2:
+        audio = audio.mean(axis=1)
+        print("[AUDIO] Converted to mono")
+
+    # Resample
+    if sr != PCM_RATE:
+        audio = resample_poly(audio, PCM_RATE, sr)
+        print(f"[AUDIO] Resampled to {PCM_RATE} Hz")
+
+    audio = np.clip(audio, -1, 1)
+    pcm = (audio * 32767).astype(np.int16)
+
+    print(f"[AUDIO] PCM16 bytes={pcm.nbytes}, samples={len(pcm)} (~{len(pcm)/PCM_RATE:.2f}s)")
+    return pcm.tobytes()
+
+def save_audio(path: str, pcm_bytes: bytes) -> None:
+    with wave.open(path, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)  # 16-bit
+        wf.setframerate(PCM_RATE)
+        wf.writeframes(pcm_bytes)
+
+    print(f"[AUDIO] Saved '{path}' bytes={len(pcm_bytes)} (~{len(pcm_bytes)/(2*PCM_RATE):.2f}s)")
+
+# =============================
+# TOOLS
+# =============================
+def calculator(expression: str) -> Dict[str, Any]:
+    # Safer than raw eval for prod: but keeping your version + guardrails.
+    allowed = set("0123456789+-*/().% ")
+    if any(ch not in allowed for ch in expression):
+        return {"ok": False, "error": "Unsupported characters in expression."}
+    try:
+        result = eval(expression, {"__builtins__": {}}, {})
+        return {"ok": True, "expression": expression, "result": result}
+    except Exception as e:
+        return {"ok": False, "error": f"Invalid expression: {e}"}
+
+def get_weather(location: str) -> Dict[str, Any]:
+    try:
+        geo = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": location, "count": 1},
+            timeout=10
+        ).json()
+
+        if "results" not in geo or not geo["results"]:
+            return {"ok": False, "error": f"Location not found: {location}"}
+
+        lat = geo["results"][0]["latitude"]
+        lon = geo["results"][0]["longitude"]
+        resolved = f"{geo['results'][0].get('name')}, {geo['results'][0].get('country_code')}"
+
+        weather = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={"latitude": lat, "longitude": lon, "current_weather": True},
+            timeout=10
+        ).json()
+
+        return {"ok": True, "location": resolved, "data": weather.get("current_weather")}
+    except Exception as e:
+        return {"ok": False, "error": f"Weather tool failed: {e}"}
+
+# =============================
+# DEBUG UTIL
+# =============================
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+async def ws_send(ws, obj: Dict[str, Any], label: str = ""):
+    payload = json.dumps(obj)
+    await ws.send(payload)
+    if label:
+        print(f"[SEND] {label}: {obj.get('type')}")
+
+def short(obj: Any, n: int = 200) -> str:
+    s = json.dumps(obj, ensure_ascii=False)
+    return s if len(s) <= n else s[:n] + "…"
+
+# =============================
+# MAIN
+# =============================
+async def run(input_file: str, output_file: str):
+    headers = {"api-key": API_KEY}
+
+    print("[CFG] REALTIME_URL =", REALTIME_URL)
+    print("[CFG] DEPLOYMENT   =", DEPLOYMENT)
+
+    t0 = now_ms()
+
+    # Trackers
+    output_audio = bytearray()
+    output_text_parts = []
+    tool_args_buffer: Dict[str, str] = {}  # call_id -> streamed args
+    tool_name_by_call: Dict[str, str] = {}
+
+    # Stage timings
+    t_connected: Optional[int] = None
+    t_session_ok: Optional[int] = None
+    t_audio_sent: Optional[int] = None
+    t_first_audio_out: Optional[int] = None
+    t_first_text_out: Optional[int] = None
+    t_done: Optional[int] = None
+
+    async with websockets.connect(REALTIME_URL, additional_headers=headers, max_size=25 * 1024 * 1024) as ws:
+        t_connected = now_ms()
+        print(f"[STAGE] Connected in {t_connected - t0} ms")
+
+        # 1) session.update
+        await ws_send(ws, {
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "modalities": ["audio"],  # session supports audio
+                "instructions": (
+                    "You are a voice assistant. "
+                    "Use tools when needed. "
+                    "Prefer speaking. "
+                    "If you respond, respond with spoken audio."
+                ),
+                "tool_choice": "auto",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "get_weather",
+                        "description": "Get current weather for a location (city/region/country).",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"location": {"type": "string"}},
+                            "required": ["location"]
+                        }
+                    },
+                    {
+                        "type": "function",
+                        "name": "calculator",
+                        "description": "Evaluate an arithmetic expression.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"expression": {"type": "string"}},
+                            "required": ["expression"]
+                        }
+                    }
+                ],
+                "audio": {
+                    "input": {"format": {"type": "audio/pcm", "rate": PCM_RATE}},
+                    "output": {"format": {"type": "audio/pcm", "rate": PCM_RATE}, "voice": "alloy"}
+                }
+            }
+        }, label="session.update")
+
+        # 2) Send audio buffer
+        pcm_data = load_audio(input_file)
+
+        await ws_send(ws, {
+            "type": "input_audio_buffer.append",
+            "audio": base64.b64encode(pcm_data).decode()
+        }, label="audio.append")
+
+        await ws_send(ws, {"type": "input_audio_buffer.commit"}, label="audio.commit")
+        t_audio_sent = now_ms()
+        print(f"[STAGE] Audio appended+committed at {t_audio_sent - t0} ms")
+
+        # 3) response.create (FORCE AUDIO output!)
+        await ws_send(ws, {
+            "type": "response.create",
+            "response": {
+                "modalities": ["audio"],  # 🔥 critical: forces response.output_audio.delta
+                "instructions": "Answer using spoken audio."
+            }
+        }, label="response.create (audio forced)")
+
+        # 4) Event loop
+        while True:
+            msg = json.loads(await ws.recv())
+            etype = msg.get("type")
+
+            # Print all events (but keep it readable)
+            if etype in {
+                "session.created",
+                "response.created",
+                "response.done",
+                "error",
+                "input_audio_buffer.speech_started",
+                "input_audio_buffer.speech_stopped",
+                "input_audio_buffer.committed",
+                "conversation.item.created",
+                "response.output_item.added",
+                "response.output_item.done",
+                "response.content_part.added",
+                "response.content_part.done",
+            }:
+                print("[EVT]", etype, short(msg, 300))
+            elif etype in {"response.text.delta", "response.output_audio.delta", "response.function_call_arguments.delta", "response.function_call_arguments.done"}:
+                print("[EVT]", etype)
+
+            # --- errors from server ---
+            if etype == "error":
+                print("[ERROR EVENT FULL]", json.dumps(msg, indent=2))
+                # stop early
+                break
+
+            # --- text output (useful for debugging even if we want audio) ---
+            if etype == "response.text.delta":
+                if t_first_text_out is None:
+                    t_first_text_out = now_ms()
+                    print(f"[LATENCY] First TEXT token at {t_first_text_out - t0} ms")
+                delta = msg.get("delta", "")
+                output_text_parts.append(delta)
+
+            # --- audio output ---
+            if etype == "response.output_audio.delta":
+                if t_first_audio_out is None:
+                    t_first_audio_out = now_ms()
+                    print(f"[LATENCY] First AUDIO chunk at {t_first_audio_out - t0} ms")
+                chunk = base64.b64decode(msg.get("delta", ""))
+                output_audio.extend(chunk)
+                # optional: print chunk sizes
+                # print("[AUDIO] chunk bytes", len(chunk))
+
+            # --- tool call streaming args ---
+            if etype == "response.function_call_arguments.delta":
+                call_id = msg.get("call_id")
+                if call_id:
+                    tool_args_buffer.setdefault(call_id, "")
+                    tool_args_buffer[call_id] += msg.get("delta", "")
+
+            if etype == "response.function_call_arguments.done":
+                call_id = msg.get("call_id")
+                name = msg.get("name")
+                args_str = msg.get("arguments", "")
+
+                if call_id and name:
+                    tool_name_by_call[call_id] = name
+
+                # Use final args; fall back to streamed
+                final_args = args_str or tool_args_buffer.get(call_id, "")
+                print(f"[TOOL] call_id={call_id} name={name} args={final_args}")
+
+                # Execute tool
+                try:
+                    args = json.loads(final_args) if final_args else {}
+                except json.JSONDecodeError:
+                    tool_output = {"ok": False, "error": "Tool args not valid JSON"}
+                else:
+                    if name == "calculator":
+                        tool_output = calculator(args.get("expression", ""))
+                    elif name == "get_weather":
+                        tool_output = get_weather(args.get("location", ""))
+                    else:
+                        tool_output = {"ok": False, "error": f"Unknown tool: {name}"}
+
+                print("[TOOL] output =", tool_output)
+
+                # Send tool output back
+                await ws_send(ws, {
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": call_id,
+                        "output": json.dumps(tool_output, ensure_ascii=False)
+                    }
+                }, label="tool.output -> conversation.item.create")
+
+                # IMPORTANT: trigger the model to continue AND FORCE AUDIO
+                await ws_send(ws, {
+                    "type": "response.create",
+                    "response": {
+                        "modalities": ["audio"],  # 🔥 force audio again
+                        "instructions": "Use the tool output and respond using spoken audio."
+                    }
+                }, label="response.create (after tool)")
+
+            if etype == "response.done":
+                t_done = now_ms()
+                print(f"[STAGE] response.done at {t_done - t0} ms")
+                break
+
+        # 5) Save outputs
+        final_text = "".join(output_text_parts).strip()
+        if final_text:
+            print("\n[FINAL TEXT OUTPUT]\n", final_text, "\n")
+
+        if len(output_audio) == 0:
+            print("[RESULT] ❌ No audio generated.")
+            print("[HINT] If you only saw response.text.* events, your deployment/region may not support audio output OR response.create wasn't forcing audio.")
+        else:
+            save_audio(output_file, bytes(output_audio))
+            print("[RESULT] ✅ Output saved:", output_file)
+
+        # 6) Summary of latency
+        print("\n========== DEBUG SUMMARY ==========")
+        print("Connected ms:", (t_connected - t0) if t_connected else None)
+        print("Audio committed ms:", (t_audio_sent - t0) if t_audio_sent else None)
+        print("First audio out ms:", (t_first_audio_out - t0) if t_first_audio_out else None)
+        print("First text out ms:", (t_first_text_out - t0) if t_first_text_out else None)
+        print("Done ms:", (t_done - t0) if t_done else None)
+        print("Audio bytes:", len(output_audio))
+        print("===================================\n")
+
+
+if __name__ == "__main__":
+    import sys
+    if len(sys.argv) != 3:
+        print("Usage: python azure_s2s_debug.py input.wav output.wav")
+        raise SystemExit(1)
+
+    asyncio.run(run(sys.argv[1], sys.argv[2]))
