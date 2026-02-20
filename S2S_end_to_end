@@ -1,0 +1,420 @@
+import argparse
+import asyncio
+import base64
+import json
+import math
+import os
+import sys
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, Optional, Tuple
+
+import numpy as np
+import requests
+import soundfile as sf
+from scipy.signal import resample_poly
+import websockets
+
+
+# -----------------------------
+# Configuration
+# -----------------------------
+REALTIME_MODEL = "gpt-4o-realtime-preview"  # model alias (use snapshot if you want)
+REALTIME_URL = f"wss://api.openai.com/v1/realtime?model={REALTIME_MODEL}"
+
+# Realtime PCM format: docs indicate PCM is 24kHz for Realtime audio/pcm.
+# We'll send mono PCM16 at 24kHz.
+PCM_RATE = 24000
+PCM_CHANNELS = 1
+PCM_DTYPE = np.int16
+
+# Chunk size: keep small enough to stream; base64 adds overhead.
+# 20ms @ 24kHz = 480 samples. 480 * 2 bytes = 960 bytes.
+CHUNK_MS = 20
+SAMPLES_PER_CHUNK = int(PCM_RATE * (CHUNK_MS / 1000.0))
+BYTES_PER_CHUNK = SAMPLES_PER_CHUNK * 2  # int16
+
+
+# -----------------------------
+# Tools (local functions)
+# -----------------------------
+def tool_calculator(expression: str) -> Dict[str, Any]:
+    """
+    Safe-ish calculator: supports basic arithmetic.
+    Rejects names/attributes, only allows digits/operators/parentheses/dot/space.
+    """
+    allowed = set("0123456789+-*/().% ")
+    if any(ch not in allowed for ch in expression):
+        return {"ok": False, "error": "Expression contains unsupported characters."}
+
+    # prevent repeated dangerous patterns even though we don't allow letters
+    # (belt & suspenders)
+    expr = expression.strip()
+    if len(expr) > 200:
+        return {"ok": False, "error": "Expression too long."}
+
+    try:
+        # Evaluate in a locked-down environment
+        result = eval(expr, {"__builtins__": {}}, {})
+        if isinstance(result, (int, float)) and (math.isfinite(float(result))):
+            return {"ok": True, "expression": expr, "result": result}
+        return {"ok": False, "error": "Result is not a finite number."}
+    except Exception as e:
+        return {"ok": False, "error": f"Failed to evaluate expression: {e}"}
+
+
+def tool_get_weather(location: str, units: str = "metric") -> Dict[str, Any]:
+    """
+    Weather via Open-Meteo (no API key): Geocode -> current weather.
+    units: "metric" or "us"
+    """
+    try:
+        geo = requests.get(
+            "https://geocoding-api.open-meteo.com/v1/search",
+            params={"name": location, "count": 1, "language": "en", "format": "json"},
+            timeout=10,
+        )
+        geo.raise_for_status()
+        gj = geo.json()
+        if not gj.get("results"):
+            return {"ok": False, "error": f"Could not geocode location '{location}'."}
+
+        r = gj["results"][0]
+        lat, lon = r["latitude"], r["longitude"]
+        resolved = f'{r.get("name")}, {r.get("country_code")}'
+
+        temperature_unit = "celsius" if units == "metric" else "fahrenheit"
+        windspeed_unit = "kmh" if units == "metric" else "mph"
+
+        w = requests.get(
+            "https://api.open-meteo.com/v1/forecast",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "current_weather": "true",
+                "temperature_unit": temperature_unit,
+                "windspeed_unit": windspeed_unit,
+            },
+            timeout=10,
+        )
+        w.raise_for_status()
+        wj = w.json()
+        cw = wj.get("current_weather")
+        if not cw:
+            return {"ok": False, "error": "No current weather returned."}
+
+        return {
+            "ok": True,
+            "location": resolved,
+            "latitude": lat,
+            "longitude": lon,
+            "units": units,
+            "current_weather": {
+                "temperature": cw.get("temperature"),
+                "windspeed": cw.get("windspeed"),
+                "winddirection": cw.get("winddirection"),
+                "weathercode": cw.get("weathercode"),
+                "time": cw.get("time"),
+            },
+        }
+    except requests.RequestException as e:
+        return {"ok": False, "error": f"Weather request failed: {e}"}
+    except Exception as e:
+        return {"ok": False, "error": f"Unexpected error: {e}"}
+
+
+# -----------------------------
+# Audio helpers
+# -----------------------------
+def load_wav_as_pcm24k_mono_int16(path: str) -> bytes:
+    """
+    Load any wav supported by soundfile, convert to mono, resample to 24k,
+    and return raw PCM16 bytes.
+    """
+    audio, sr = sf.read(path, always_2d=True)
+    # audio shape: (N, C)
+    audio = audio.astype(np.float32)
+
+    # to mono
+    mono = np.mean(audio, axis=1)
+
+    # resample if needed
+    if sr != PCM_RATE:
+        # resample_poly requires integer up/down
+        # use gcd to reduce
+        g = math.gcd(sr, PCM_RATE)
+        up = PCM_RATE // g
+        down = sr // g
+        mono = resample_poly(mono, up, down).astype(np.float32)
+
+    # clamp to [-1, 1] then convert to int16
+    mono = np.clip(mono, -1.0, 1.0)
+    pcm = (mono * 32767.0).astype(np.int16)
+    return pcm.tobytes()
+
+
+def write_pcm16_wav(path: str, pcm_bytes: bytes, sr: int = PCM_RATE) -> None:
+    pcm = np.frombuffer(pcm_bytes, dtype=np.int16)
+    sf.write(path, pcm, sr, subtype="PCM_16")
+
+
+# -----------------------------
+# Realtime session + tool router
+# -----------------------------
+@dataclass
+class PendingCall:
+    name: str
+    call_id: str
+    arguments_json_str: str = ""
+
+
+def build_tools_schema() -> list:
+    """
+    Tools registered to the model. Model chooses tool + arguments (tool_choice=auto).
+    """
+    return [
+        {
+            "type": "function",
+            "name": "get_weather",
+            "description": (
+                "Get current weather for a location name (city, region, country). "
+                "Use when user asks about weather/temperature/wind/forecast."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "location": {
+                        "type": "string",
+                        "description": "Location name like 'Chennai', 'Bengaluru, India', 'New York'.",
+                    },
+                    "units": {
+                        "type": "string",
+                        "enum": ["metric", "us"],
+                        "description": "metric=Celsius/kmh, us=Fahrenheit/mph",
+                        "default": "metric",
+                    },
+                },
+                "required": ["location"],
+            },
+        },
+        {
+            "type": "function",
+            "name": "calculator",
+            "description": (
+                "Evaluate a math expression (arithmetic). Use when user asks to calculate."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "expression": {
+                        "type": "string",
+                        "description": "Math expression like '(12.5*3)/7 + 2'.",
+                    }
+                },
+                "required": ["expression"],
+            },
+        },
+    ]
+
+
+async def ws_send(ws, obj: Dict[str, Any]) -> None:
+    await ws.send(json.dumps(obj))
+
+
+async def run_realtime_s2s(
+    input_wav: str,
+    output_wav: str,
+    instructions: str,
+    api_key: str,
+    voice: str,
+) -> None:
+    # Load input audio and chunk it
+    pcm_in = load_wav_as_pcm24k_mono_int16(input_wav)
+    chunks = [pcm_in[i : i + BYTES_PER_CHUNK] for i in range(0, len(pcm_in), BYTES_PER_CHUNK)]
+
+    out_pcm = bytearray()
+    pending_calls: Dict[str, PendingCall] = {}  # call_id -> PendingCall
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        # If your account requires the legacy beta header, you may need:
+        # "OpenAI-Beta": "realtime=v1",
+    }
+
+    async with websockets.connect(REALTIME_URL, extra_headers=headers, max_size=25 * 1024 * 1024) as ws:
+        # 1) Configure session: realtime + audio I/O + tools + tool_choice auto
+        await ws_send(
+            ws,
+            {
+                "type": "session.update",
+                "session": {
+                    "type": "realtime",
+                    "instructions": instructions,
+                    "tools": build_tools_schema(),
+                    "tool_choice": "auto",
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": PCM_RATE},
+                            "noise_reduction": {"type": "near_field"},
+                            # transcription is optional; handy for debugging:
+                            # "transcription": {"model": "gpt-4o-mini-transcribe"},
+                            "turn_detection": None,  # file-based; we commit manually
+                        },
+                        "output": {
+                            "format": {"type": "audio/pcm", "rate": PCM_RATE},
+                            "voice": voice,
+                            "speed": 1.0,
+                        },
+                    },
+                },
+            },
+        )
+
+        # 2) Stream audio into input buffer
+        for b in chunks:
+            await ws_send(
+                ws,
+                {
+                    "type": "input_audio_buffer.append",
+                    "audio": base64.b64encode(b).decode("ascii"),
+                },
+            )
+
+        # 3) Commit user audio -> creates a user message item
+        await ws_send(ws, {"type": "input_audio_buffer.commit"})
+
+        # 4) Trigger a model response (since we disabled VAD auto-response)
+        await ws_send(ws, {"type": "response.create"})
+
+        # 5) Event loop: handle audio output + tool calls
+        response_done = False
+        last_text_transcript: Optional[str] = None
+
+        while not response_done:
+            raw = await ws.recv()
+            evt = json.loads(raw)
+            et = evt.get("type")
+
+            # --- Audio streaming out ---
+            if et == "response.output_audio.delta":
+                delta_b64 = evt.get("delta", "")
+                if delta_b64:
+                    out_pcm.extend(base64.b64decode(delta_b64))
+
+            elif et == "response.output_audio_transcript.done":
+                # transcript of the spoken assistant output (nice for logs)
+                last_text_transcript = evt.get("transcript")
+
+            # --- Tool calling ---
+            elif et == "response.function_call_arguments.delta":
+                call_id = evt.get("call_id")
+                if call_id:
+                    pending_calls.setdefault(call_id, PendingCall(name="", call_id=call_id))
+                    pending_calls[call_id].arguments_json_str += evt.get("delta", "")
+
+            elif et == "response.function_call_arguments.done":
+                call_id = evt.get("call_id")
+                name = evt.get("name")
+                args_str = evt.get("arguments", "")
+
+                if not call_id or not name:
+                    continue
+
+                # Prefer the final args from .done
+                pending_calls[call_id] = PendingCall(name=name, call_id=call_id, arguments_json_str=args_str)
+
+                # Execute the tool locally
+                tool_output: Dict[str, Any]
+                try:
+                    args = json.loads(args_str) if args_str else {}
+                except json.JSONDecodeError:
+                    args = {}
+                    tool_output = {"ok": False, "error": "Tool arguments were not valid JSON."}
+                else:
+                    if name == "get_weather":
+                        tool_output = tool_get_weather(
+                            location=args.get("location", ""),
+                            units=args.get("units", "metric"),
+                        )
+                    elif name == "calculator":
+                        tool_output = tool_calculator(expression=args.get("expression", ""))
+                    else:
+                        tool_output = {"ok": False, "error": f"Unknown tool: {name}"}
+
+                # Send tool output back as a conversation item
+                await ws_send(
+                    ws,
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "function_call_output",
+                            "call_id": call_id,
+                            "output": json.dumps(tool_output, ensure_ascii=False),
+                        },
+                    },
+                )
+
+                # Trigger model to continue (generate spoken answer using tool output)
+                await ws_send(ws, {"type": "response.create"})
+
+            # --- Response completion ---
+            elif et == "response.done":
+                response_done = True
+
+            # --- Optional: print errors for debugging ---
+            elif et == "error":
+                # Server error event
+                print("Server error:", json.dumps(evt, indent=2), file=sys.stderr)
+                # stop to avoid infinite loop
+                response_done = True
+
+        # Write final audio
+        if len(out_pcm) == 0:
+            raise RuntimeError("No output audio received. Check model/voice config and events.")
+
+        write_pcm16_wav(output_wav, bytes(out_pcm), sr=PCM_RATE)
+
+        if last_text_transcript:
+            print("\nAssistant transcript:\n", last_text_transcript)
+
+
+def main():
+    p = argparse.ArgumentParser(description="End-to-end Speech→Speech with Realtime + tool calling.")
+    p.add_argument("--in", dest="inp", required=True, help="Input .wav file (any PCM wav supported by soundfile).")
+    p.add_argument("--out", dest="out", required=True, help="Output .wav file (24kHz PCM16).")
+    p.add_argument(
+        "--voice",
+        default="alloy",
+        help="Realtime voice (e.g., alloy, ash, ballad, coral, echo, sage, shimmer, verse, marin, cedar).",
+    )
+    p.add_argument(
+        "--instructions",
+        default=(
+            "You are a helpful voice assistant. "
+            "If the user asks about weather, call get_weather. "
+            "If the user asks to calculate, call calculator. "
+            "Otherwise answer normally. "
+            "Speak clearly and read numbers precisely."
+        ),
+        help="System instructions for the session.",
+    )
+    args = p.parse_args()
+
+    api_key = os.environ.get("OPENAI_API_KEY")
+    if not api_key:
+        print("Missing OPENAI_API_KEY environment variable.", file=sys.stderr)
+        sys.exit(1)
+
+    asyncio.run(
+        run_realtime_s2s(
+            input_wav=args.inp,
+            output_wav=args.out,
+            instructions=args.instructions,
+            api_key=api_key,
+            voice=args.voice,
+        )
+    )
+
+
+if __name__ == "__main__":
+    main()
