@@ -1,0 +1,197 @@
+import asyncio
+import websockets
+import os
+import json
+import base64
+import numpy as np
+import soundfile as sf
+import requests
+from scipy.signal import resample_poly
+
+# =============================
+# CONFIG
+# =============================
+
+API_KEY = os.environ.get("AZURE_OPENAI_API_KEY")
+ENDPOINT = os.environ.get("AZURE_OPENAI_ENDPOINT")
+DEPLOYMENT = os.environ.get("AZURE_OPENAI_DEPLOYMENT")
+
+if not API_KEY or not ENDPOINT or not DEPLOYMENT:
+    raise Exception("Missing Azure environment variables")
+
+REALTIME_URL = (
+    f"{ENDPOINT.replace('https://','wss://')}/openai/realtime"
+    f"?api-version=2024-10-01-preview"
+    f"&deployment={DEPLOYMENT}"
+)
+
+PCM_RATE = 24000
+
+# =============================
+# AUDIO HELPERS
+# =============================
+
+def load_audio(path):
+    audio, sr = sf.read(path)
+    if sr != PCM_RATE:
+        audio = resample_poly(audio, PCM_RATE, sr)
+    audio = np.clip(audio, -1, 1)
+    pcm = (audio * 32767).astype(np.int16)
+    return pcm.tobytes()
+
+def save_audio(path, pcm_bytes):
+    audio = np.frombuffer(pcm_bytes, dtype=np.int16)
+    sf.write(path, audio, PCM_RATE)
+
+# =============================
+# TOOLS
+# =============================
+
+def calculator(expression):
+    try:
+        result = eval(expression, {"__builtins__": {}})
+        return {"ok": True, "result": result}
+    except:
+        return {"ok": False, "error": "Invalid expression"}
+
+def get_weather(location):
+    geo = requests.get(
+        "https://geocoding-api.open-meteo.com/v1/search",
+        params={"name": location, "count": 1}
+    ).json()
+
+    if "results" not in geo:
+        return {"ok": False, "error": "Location not found"}
+
+    lat = geo["results"][0]["latitude"]
+    lon = geo["results"][0]["longitude"]
+
+    weather = requests.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params={
+            "latitude": lat,
+            "longitude": lon,
+            "current_weather": True
+        }
+    ).json()
+
+    return {"ok": True, "data": weather.get("current_weather")}
+
+# =============================
+# MAIN REALTIME FUNCTION
+# =============================
+
+async def run(input_file, output_file):
+
+    headers = {
+        "api-key": API_KEY
+    }
+
+    async with websockets.connect(REALTIME_URL, extra_headers=headers) as ws:
+
+        # Configure session
+        await ws.send(json.dumps({
+            "type": "session.update",
+            "session": {
+                "type": "realtime",
+                "instructions": "Use tools when needed. Speak clearly.",
+                "tool_choice": "auto",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "get_weather",
+                        "description": "Get current weather",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "location": {"type": "string"}
+                            },
+                            "required": ["location"]
+                        }
+                    },
+                    {
+                        "type": "function",
+                        "name": "calculator",
+                        "description": "Perform math calculation",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "expression": {"type": "string"}
+                            },
+                            "required": ["expression"]
+                        }
+                    }
+                ],
+                "audio": {
+                    "input": {
+                        "format": {"type": "audio/pcm", "rate": PCM_RATE}
+                    },
+                    "output": {
+                        "format": {"type": "audio/pcm", "rate": PCM_RATE},
+                        "voice": "alloy"
+                    }
+                }
+            }
+        }))
+
+        # Send audio
+        pcm_data = load_audio(input_file)
+
+        await ws.send(json.dumps({
+            "type": "input_audio_buffer.append",
+            "audio": base64.b64encode(pcm_data).decode()
+        }))
+
+        await ws.send(json.dumps({
+            "type": "input_audio_buffer.commit"
+        }))
+
+        await ws.send(json.dumps({
+            "type": "response.create"
+        }))
+
+        output_audio = bytearray()
+
+        while True:
+            msg = json.loads(await ws.recv())
+
+            if msg["type"] == "response.output_audio.delta":
+                output_audio.extend(base64.b64decode(msg["delta"]))
+
+            elif msg["type"] == "response.function_call_arguments.done":
+                name = msg["name"]
+                args = json.loads(msg["arguments"])
+
+                if name == "calculator":
+                    result = calculator(args["expression"])
+                elif name == "get_weather":
+                    result = get_weather(args["location"])
+                else:
+                    result = {"ok": False}
+
+                await ws.send(json.dumps({
+                    "type": "conversation.item.create",
+                    "item": {
+                        "type": "function_call_output",
+                        "call_id": msg["call_id"],
+                        "output": json.dumps(result)
+                    }
+                }))
+
+                await ws.send(json.dumps({
+                    "type": "response.create"
+                }))
+
+            elif msg["type"] == "response.done":
+                break
+
+        save_audio(output_file, bytes(output_audio))
+        print("✅ Output saved:", output_file)
+
+# =============================
+# RUN
+# =============================
+
+if __name__ == "__main__":
+    import sys
+    asyncio.run(run(sys.argv[1], sys.argv[2]))
